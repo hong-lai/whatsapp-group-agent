@@ -9,12 +9,15 @@ import {
 } from '@whiskeysockets/baileys'
 import {
     attachNearbyAlbumMedia,
+    getAppSetting,
     getMessageMediaState,
     insertMessage,
+    listReconnectGapMessages,
     markMessageForwarded,
     nextAlbumIndex,
     removeReaction,
     resolveAlbumParent,
+    setAppSetting,
     updateAlbumExpected,
     updateAlbumLink,
     upsertGroup,
@@ -62,6 +65,73 @@ export function unixSeconds(value: unknown): number {
 
 export function historyCutoffSeconds(): number {
     return Math.floor(Date.now() / 1000) - config.catchupBackfillSeconds
+}
+
+const RECONNECT_GAP_BACKFILL_KEY = 'workflow_reconnect_gap_v1'
+
+/**
+ * History backfill stays off the workflow queue. A message at or after the
+ * last live row in that group is the reconnect gap and should run.
+ * `liveHeads` is captured once per connection so a newer live message cannot
+ * hide an older gap message that arrives later in the same sync.
+ */
+export function workflowHistoryFlag(
+    isHistory: boolean,
+    groupJid: string | null | undefined,
+    timestamp: number,
+    liveHeads: ReadonlyMap<string, number> | null
+): boolean {
+    if (!isHistory) return false
+    if (!liveHeads || !groupJid) return true
+    const head = liveHeads.get(groupJid)
+    if (head == null) return true
+    return timestamp < head
+}
+
+/** One pass over gap rows already stored before this fix. A stable job id makes a retry safe. */
+export async function backfillReconnectGapWorkflows(): Promise<void> {
+    if (!config.workflowsEnabled) return
+    if (await getAppSetting(RECONNECT_GAP_BACKFILL_KEY)) return
+    const rows = await listReconnectGapMessages()
+    let enqueued = 0
+    let failed = 0
+    for (const row of rows) {
+        const created = await enqueueMessageEvent(
+            {
+                event: 'message.created',
+                messageId: row.messageId,
+                groupJid: row.groupJid,
+                messageType: row.messageType,
+                mediaPath: null,
+                isHistory: false,
+            },
+            { jobId: `reconnect-gap:message.created:${row.messageId}` }
+        )
+        const media =
+            !row.mediaPath ||
+            (await enqueueMessageEvent(
+                {
+                    event: 'message.media_ready',
+                    messageId: row.messageId,
+                    groupJid: row.groupJid,
+                    messageType: row.messageType,
+                    mediaPath: row.mediaPath,
+                    isHistory: false,
+                },
+                { jobId: `reconnect-gap:message.media_ready:${row.messageId}` }
+            ))
+        if (created || (row.mediaPath && media)) enqueued += 1
+        if (!created || !media) failed += 1
+    }
+    if (failed > 0) {
+        log.warn({ messages: rows.length, enqueued, failed }, 'workflow.reconnect_backfill_incomplete')
+        return
+    }
+    await setAppSetting(RECONNECT_GAP_BACKFILL_KEY, {
+        at: new Date().toISOString(),
+        messages: rows.length,
+    })
+    log.info({ messages: rows.length, enqueued }, 'workflow.reconnect_backfill')
 }
 
 /** Old history is ignored, except rows already saved with no media file. Stickers stay ignored. */
@@ -281,7 +351,8 @@ export async function processMessage(
     m: WAMessage,
     sock: WASocket,
     isHistory = false,
-    onTracked?: (groupJid: string) => void
+    onTracked?: (groupJid: string) => void,
+    liveHeads: ReadonlyMap<string, number> | null = null
 ): Promise<'ignored' | 'saved' | 'reaction' | 'error' | 'edited'> {
     if (!m.message || !m.key.remoteJid) return 'ignored'
     if (isEditEnvelope(m.message)) return 'ignored'
@@ -322,6 +393,7 @@ export async function processMessage(
         await setSenderDisplayNames(nameEntries)
     }
     const timestamp = unixSeconds(m.messageTimestamp)
+    const queueAsHistory = workflowHistoryFlag(isHistory, jid, timestamp, liveHeads)
     if (isHistory && timestamp < historyCutoffSeconds()) {
         const retryMissingMedia =
             Boolean(messageId) &&
@@ -399,7 +471,7 @@ export async function processMessage(
                 if (editedText != null) {
                     const result = await applyPlaintextEdit(messageId, editedText, {
                         groupJid: jid,
-                        isHistory,
+                        isHistory: queueAsHistory,
                     })
                     if (result === 'applied') return 'edited'
                 }
@@ -419,6 +491,7 @@ export async function processMessage(
                     messageType,
                     timestamp,
                     isHistory,
+                    workflowIsHistory: queueAsHistory,
                     senderName,
                     albumIndex: association.index ?? null,
                 }
@@ -595,6 +668,7 @@ export async function processMessage(
                 messageType,
                 timestamp,
                 isHistory,
+                workflowIsHistory: queueAsHistory,
                 senderName,
                 albumIndex: albumIndex ?? null,
             }
@@ -624,13 +698,16 @@ export async function processMessage(
             },
             'message.ingested'
         )
+        if (isHistory && !queueAsHistory) {
+            log.info({ messageId, groupJid: jid, messageType }, 'workflow.reconnect_message')
+        }
         void enqueueMessageEvent({
             event: 'message.created',
             messageId,
             groupJid: jid,
             messageType,
             mediaPath: null,
-            isHistory,
+            isHistory: queueAsHistory,
         })
         return 'saved'
     } catch (err) {

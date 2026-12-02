@@ -1,5 +1,7 @@
 import makeWASocket, {
     DisconnectReason,
+    fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     type BaileysEventMap,
     type GroupMetadata,
     isJidGroup,
@@ -16,6 +18,7 @@ import {
     getLatestGroupMessage,
     getStoredMessageForGetMessage,
     initDb,
+    listGroupLiveHeadTimestamps,
 } from '../../../packages/shared/src/db/index.js'
 import { loadFilenameFormatSettings } from '../../../packages/shared/src/filenameFormat.js'
 import { log } from '../../../packages/shared/src/log.js'
@@ -60,11 +63,13 @@ import {
     recoverPendingMediaDownloads,
 } from './media.js'
 import {
+    backfillReconnectGapWorkflows,
     historyCutoffSeconds,
     isMissingMediaBackfill,
     processMessage,
     resolveGroupMetadata,
     unixSeconds,
+    workflowHistoryFlag,
 } from './processMessage.js'
 import { createSerialQueue } from './rateLimit.js'
 
@@ -131,6 +136,23 @@ function scheduleReconnect(immediate = false): void {
     }, delay)
 }
 
+async function resolveWaWebVersion() {
+    // rc14's bundled revision is what WhatsApp answers with 405. The published
+    // Baileys constant lags the same way, so prefer the live web client.
+    const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) })
+    if (live.isLatest) return live.version
+    const published = await fetchLatestBaileysVersion()
+    log.warn(
+        {
+            version: published.version.join('.'),
+            publishedIsLatest: published.isLatest,
+            err: live.error,
+        },
+        'whatsapp.version_fallback'
+    )
+    return published.version
+}
+
 async function connectToWhatsApp() {
     if (reconnectTimer) {
         clearTimeout(reconnectTimer)
@@ -139,8 +161,13 @@ async function connectToWhatsApp() {
     void noteConnecting()
     const { state, saveCreds } = await useMultiFileAuthState(config.authDir)
 
+    const version = await resolveWaWebVersion()
+    log.info({ version: version.join('.') }, 'whatsapp.version')
     const existingSession = (state.creds.accountSyncCounter ?? 0) > 0
+    const liveHeads = await listGroupLiveHeadTimestamps()
+    await backfillReconnectGapWorkflows()
     const sock = makeWASocket({
+        version,
         auth: state,
         logger: pino({ level: 'silent' }),
         cachedGroupMetadata: async (jid) => getGroupMetadata(jid),
@@ -340,10 +367,13 @@ async function connectToWhatsApp() {
                 }
                 counts[await processMessage(m, sock, true, (trackedJid) => {
                     catchup.setTrackedGroups([trackedJid])
-                })] += 1
+                }, liveHeads)] += 1
             }
             for (const m of historyMessages) {
-                const result = await applyIncomingEdit(m, true)
+                const result = await applyIncomingEdit(
+                    m,
+                    workflowHistoryFlag(true, m.key.remoteJid, unixSeconds(m.messageTimestamp), liveHeads)
+                )
                 if (result === 'applied') counts.edited += 1
             }
             await catchup.considerHistoryBatch(historyMessages, syncType, latestBefore)
@@ -399,10 +429,18 @@ async function connectToWhatsApp() {
                 }
             }
             for (const m of incoming) {
-                await processMessage(m, sock, isHistory, track)
+                await processMessage(m, sock, isHistory, track, liveHeads)
             }
             for (const m of incoming) {
-                await applyIncomingEdit(m, isHistory)
+                await applyIncomingEdit(
+                    m,
+                    workflowHistoryFlag(
+                        isHistory,
+                        m.key.remoteJid,
+                        unixSeconds(m.messageTimestamp),
+                        liveHeads
+                    )
+                )
             }
         }
 

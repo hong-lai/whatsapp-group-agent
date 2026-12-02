@@ -48,7 +48,11 @@ export const config = {
     logLevel: envLogLevel('LOG_LEVEL', 'info'),
     /** Enqueue message events for external Python workflow workers (BullMQ). */
     workflowsEnabled: env('WORKFLOWS_ENABLED', 'false') === 'true',
-    /** When false, history/catch-up messages are not enqueued (avoids LLM floods). */
+    /**
+     * When false, history backfill is not enqueued.
+     * Messages at or after the last live message still are, so a reconnect
+     * runs workflows on what arrived while the socket was down.
+     */
     workflowsProcessHistory: env('WORKFLOWS_PROCESS_HISTORY', 'false') === 'true',
     /**
      * Workflows the Python worker may run (comma-separated).

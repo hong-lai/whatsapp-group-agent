@@ -34,7 +34,8 @@ function getQueue(): Queue<MessageEventJob> {
 }
 
 export async function enqueueMessageEvent(
-    job: Omit<MessageEventJob, 'enqueuedAt'>
+    job: Omit<MessageEventJob, 'enqueuedAt'>,
+    options?: { jobId?: string }
 ): Promise<boolean> {
     if (!config.workflowsEnabled) return false
     if (job.isHistory && !config.workflowsProcessHistory) return false
@@ -45,7 +46,8 @@ export async function enqueueMessageEvent(
     }
 
     // Unique job id per event revision so edits re-run and deletes are distinct.
-    const jobId = `${job.event}:${job.messageId}:${Date.now()}`
+    // Callers can pass a stable id when a retry must not queue the same work twice.
+    const jobId = options?.jobId ?? `${job.event}:${job.messageId}:${Date.now()}`
 
     try {
         await getQueue().add(job.event, payload, { jobId })
@@ -61,6 +63,11 @@ export async function enqueueMessageEvent(
         )
         return true
     } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        if (message.includes('already exists') || message.includes('JobId')) {
+            log.debug({ jobId, event: job.event, messageId: job.messageId }, 'workflow.enqueue_duplicate')
+            return true
+        }
         log.warn(
             { err, event: job.event, messageId: job.messageId },
             'workflow.enqueue_failed'

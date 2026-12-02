@@ -35,7 +35,7 @@ type PendingEdit = {
     }
 }
 
-export type EditResult = 'not-edit' | 'applied' | 'pending' | 'failed'
+export type EditResult = 'not-edit' | 'applied' | 'unchanged' | 'pending' | 'failed'
 
 function encodePendingEdit(edit: PendingEdit): CachedPendingEdit {
     const cached: CachedPendingEdit = {
@@ -228,11 +228,12 @@ async function persistEdit(
     meta: { groupJid: string | null; isHistory: boolean }
 ): Promise<EditResult> {
     const updated = await markMessageEdited(targetId, text)
-    if (!updated) {
+    if (updated === 'missing') {
         await queuePending(targetId, { ...meta, text })
         log.warn({ targetMessageId: targetId, groupJid: meta.groupJid }, 'message.edit_target_missing')
         return 'pending'
     }
+    if (updated === 'unchanged') return 'unchanged'
     log.info(
         { messageId: targetId, groupJid: meta.groupJid, isHistory: meta.isHistory },
         'message.edited'

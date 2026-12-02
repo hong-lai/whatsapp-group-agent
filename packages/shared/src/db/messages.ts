@@ -226,6 +226,66 @@ export async function getOldestGroupMessage(groupJid: string): Promise<LatestGro
     return getGroupMessageAnchor(groupJid, 'oldest')
 }
 
+/** Newest live (`is_history = false`) timestamp per group, in unix seconds. */
+export async function listGroupLiveHeadTimestamps(): Promise<Map<string, number>> {
+    const result = await pool.query<{ group_jid: string; timestamp: string | null }>(
+        `SELECT group_jid,
+                EXTRACT(EPOCH FROM MAX(timestamp))::bigint::text AS timestamp
+         FROM messages
+         WHERE is_history = FALSE AND timestamp IS NOT NULL
+         GROUP BY group_jid`
+    )
+    const heads = new Map<string, number>()
+    for (const row of result.rows) {
+        const timestamp = Number(row.timestamp)
+        if (!row.group_jid || !Number.isFinite(timestamp)) continue
+        heads.set(row.group_jid, timestamp)
+    }
+    return heads
+}
+
+export type ReconnectGapMessage = {
+    messageId: string
+    groupJid: string
+    messageType: string
+    mediaPath: string | null
+}
+
+/**
+ * History rows at or after the newest live message in the same group.
+ * Those are messages ingested from a reconnect gap. Older backfill is excluded.
+ */
+export async function listReconnectGapMessages(): Promise<ReconnectGapMessage[]> {
+    const result = await pool.query<{
+        message_id: string
+        group_jid: string
+        message_type: string
+        media_path: string | null
+    }>(
+        `SELECT m.message_id, m.group_jid, m.message_type, m.media_path
+         FROM messages m
+         JOIN (
+            SELECT group_jid, MAX(timestamp) AS live_head
+            FROM messages
+            WHERE is_history = FALSE AND timestamp IS NOT NULL
+            GROUP BY group_jid
+         ) live ON live.group_jid = m.group_jid
+         WHERE m.is_history = TRUE
+           AND m.is_deleted = FALSE
+           AND m.timestamp >= live.live_head
+           AND NOT EXISTS (
+                SELECT 1 FROM workflow_runs w WHERE w.message_id = m.message_id
+           )
+         ORDER BY m.timestamp ASC, m.message_id ASC`
+    )
+    return result.rows.map((row) => ({
+        messageId: row.message_id,
+        groupJid: row.group_jid,
+        messageType: row.message_type,
+        mediaPath: row.media_path,
+    }))
+}
+
 export type MissingMediaMessage = {
     groupJid: string
     messageId: string
@@ -650,12 +710,29 @@ export async function fillMessageSecretIfMissing(
     return (result.rowCount ?? 0) > 0
 }
 
-export async function markMessageEdited(messageId: string, textContent: string): Promise<boolean> {
-    const result = await pool.query(
-        'UPDATE messages SET text_content = $1, is_edited = TRUE WHERE message_id = $2',
+export async function markMessageEdited(
+    messageId: string,
+    textContent: string
+): Promise<'applied' | 'unchanged' | 'missing'> {
+    const result = await pool.query<{ found: boolean; changed: boolean }>(
+        `WITH target AS (
+            SELECT message_id FROM messages WHERE message_id = $2
+         ),
+         updated AS (
+            UPDATE messages
+            SET text_content = $1, is_edited = TRUE
+            WHERE message_id = $2
+              AND text_content IS DISTINCT FROM $1
+            RETURNING message_id
+         )
+         SELECT
+            EXISTS (SELECT 1 FROM target) AS found,
+            EXISTS (SELECT 1 FROM updated) AS changed`,
         [textContent, messageId]
     )
-    return (result.rowCount ?? 0) > 0
+    const row = result.rows[0]
+    if (!row?.found) return 'missing'
+    return row.changed ? 'applied' : 'unchanged'
 }
 
 export async function markMessagesDeleted(

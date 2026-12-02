@@ -208,7 +208,7 @@ function enqueueMediaReady(meta: MediaStoreMeta, mediaPath: string): void {
         groupJid: meta.groupJid,
         messageType: meta.messageType,
         mediaPath,
-        isHistory: meta.isHistory,
+        isHistory: meta.workflowIsHistory ?? meta.isHistory,
     })
 }
 
@@ -264,6 +264,8 @@ export type MediaStoreMeta = {
     messageType: string
     timestamp: number
     isHistory: boolean
+    /** Queue flag. False runs workflows for a file that arrived in a reconnect gap. */
+    workflowIsHistory?: boolean
     senderName: string
     albumIndex: number | null
 }
